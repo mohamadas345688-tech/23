@@ -1,0 +1,97 @@
+name: 🚀 ساخت رانر ویندوز روی Google Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      gcp_key:
+        description: 'GCP Service Account Key (JSON)'
+        required: true
+        type: string
+      tailscale_key:
+        description: 'کلید Tailscale'
+        required: true
+        type: string
+
+env:
+  INSTANCE_NAME: "github-runner-$(date +%s)"
+  ZONE: "us-central1-a"
+  MACHINE_TYPE: "n2-standard-4"
+
+jobs:
+  create-instance:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: تنظیم GCP
+        run: |
+          echo "🔧 تنظیم Google Cloud..."
+          
+          # ذخیره کلید
+          echo '${{ github.event.inputs.gcp_key }}' > gcp-key.json
+          
+          # فعال‌سازی authentication
+          gcloud auth activate-service-account --key-file=gcp-key.json
+          gcloud config set project $(cat gcp-key.json | jq -r '.project_id')
+
+      - name: ایجاد Instance ویندوز
+        run: |
+          echo "🖥️ ایجاد VM ویندوز..."
+          
+          # ایجاد instance
+          gcloud compute instances create ${{ env.INSTANCE_NAME }} \
+            --zone=${{ env.ZONE }} \
+            --machine-type=${{ env.MACHINE_TYPE }} \
+            --image-family=windows-2022 \
+            --image-project=windows-cloud \
+            --boot-disk-size=100GB \
+            --metadata=windows-startup-script-ps1="
+              # اسکریپت راه‌اندازی
+              Set-ExecutionPolicy Bypass -Scope Process -Force
+              
+              # نصب Tailscale
+              \$ts_url = 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi'
+              Invoke-WebRequest -Uri \$ts_url -OutFile \$env:TEMP\\tailscale.msi
+              Start-Process msiexec.exe -Wait -ArgumentList '/i \"\$env:TEMP\\tailscale.msi\" /quiet'
+              Start-Sleep 30
+              
+              # اتصال Tailscale
+              & 'C:\\Program Files\\Tailscale\\tailscale.exe' up --auth-key '${{ github.event.inputs.tailscale_key }}' --hostname 'gcp-windows-runner'
+              
+              # نمایش IP
+              \$ip = & 'C:\\Program Files\\Tailscale\\tailscale.exe' ip -4
+              echo \"Tailscale IP: \$ip\" > C:\\tailscale-ip.txt
+            "
+          
+          echo "✅ Instance ایجاد شد"
+
+      - name: دریافت اطلاعات
+        run: |
+          echo "📡 دریافت اطلاعات..."
+          
+          # دریافت IP خارجی
+          EXTERNAL_IP=$(gcloud compute instances describe ${{ env.INSTANCE_NAME }} \
+            --zone=${{ env.ZONE }} \
+            --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
+          
+          echo "External IP: $EXTERNAL_IP"
+          
+          # ایجاد فایل RDP
+          cat > connect.rdp << EOF
+          full address:s:$EXTERNAL_IP
+          username:s:$USERNAME
+          prompt for credentials:i:1
+          EOF
+          
+          echo "📋 برای اتصال:"
+          echo "mstsc /v:$EXTERNAL_IP"
+          echo ""
+          echo "🔐 رمز عبور:"
+          echo "از طریق Serial Console در GCP دریافت کنید"
+          echo "یا با دستور زیر reset کنید:"
+          echo "gcloud compute reset-windows-password ${{ env.INSTANCE_NAME }} --zone ${{ env.ZONE }}"
+
+      - name: آپلود فایل اتصال
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcp-windows-connection
+          path: connect.rdp
